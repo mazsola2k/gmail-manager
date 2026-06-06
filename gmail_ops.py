@@ -1,7 +1,238 @@
 """Gmail API helper functions for fetching stats and performing cleanup."""
 
+import re
 import time
+from collections import Counter
+from email.utils import parseaddr
 from googleapiclient.discovery import build
+
+
+# Map the category names shown in the UI to a Gmail search query.
+CATEGORY_QUERIES = {
+    "Inbox": "in:inbox",
+    "Sent": "in:sent",
+    "Spam": "in:spam",
+    "Trash": "in:trash",
+    "Unread": "is:unread",
+    "Promotions": "category:promotions",
+    "Social": "category:social",
+    "Updates": "category:updates",
+    "Forums": "category:forums",
+    "All Mail": "in:anywhere",
+}
+
+
+def _parse_sender(raw):
+    """Return a normalized 'Name <email>' or just email from a header value."""
+    name, addr = parseaddr(raw or "")
+    addr = addr.lower()
+    if name:
+        return f"{name} <{addr}>" if addr else name
+    return addr or "(unknown)"
+
+
+_MACHINE_SENDER_RE = re.compile(
+    r"(no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply|notifications?|mailer-daemon|"
+    r"postmaster|bounce|newsletter|hirlevel|marketing|info@|support@|auto(matic)?@|"
+    r"alerts?@|updates?@|news@|deals?@|promo)",
+    re.I,
+)
+
+
+def estimate_count(service, query):
+    """Fast approximate count via Gmail's resultSizeEstimate (single API call)."""
+    try:
+        r = (
+            service.users().messages()
+            .list(userId="me", q=query, maxResults=1,
+                  fields="resultSizeEstimate")
+            .execute()
+        )
+        return r.get("resultSizeEstimate", 0)
+    except Exception:
+        return 0
+
+
+def _batch_get_metadata(service, ids, headers, progress_callback=None):
+    """Fetch message metadata for many IDs using Gmail's batch HTTP API.
+
+    Returns a list of message dicts. Batches of 100 (Gmail's max per batch
+    request) instead of one round-trip per message — dramatically faster.
+    """
+    results = []
+
+    def make_cb():
+        def _cb(request_id, response, exception):
+            if exception is None and response is not None:
+                results.append(response)
+            if progress_callback:
+                progress_callback(len(results))
+        return _cb
+
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        for attempt in range(3):
+            try:
+                batch = service.new_batch_http_request(callback=make_cb())
+                for mid in chunk:
+                    batch.add(
+                        service.users().messages().get(
+                            userId="me", id=mid, format="metadata",
+                            metadataHeaders=headers,
+                        )
+                    )
+                batch.execute()
+                break
+            except Exception:
+                if attempt < 2:
+                    time.sleep(1)
+    return results
+
+
+def _get_user_email(service):
+    try:
+        return service.users().getProfile(userId="me").execute().get("emailAddress", "").lower()
+    except Exception:
+        return ""
+
+
+def _classify_message(headers, user_email):
+    """Return 'human' or 'machine' based on header heuristics."""
+    # Strong bulk/list signals → machine.
+    for h in ("List-Unsubscribe", "List-Id", "List-Post", "Feedback-ID", "X-Campaign", "X-Mailer-Type"):
+        if headers.get(h):
+            return "machine"
+
+    prec = (headers.get("Precedence", "") or "").lower()
+    if prec in ("bulk", "list", "junk", "auto_reply"):
+        return "machine"
+    if (headers.get("Auto-Submitted", "") or "").lower() not in ("", "no"):
+        return "machine"
+
+    frm = (headers.get("From", "") or "").lower()
+    if _MACHINE_SENDER_RE.search(frm):
+        return "machine"
+
+    # Addressed directly to the user (not just bcc'd as part of a blast) → human.
+    recips = ((headers.get("To", "") or "") + " " + (headers.get("Cc", "") or "")).lower()
+    if user_email and user_email in recips:
+        return "human"
+
+    return "human"
+
+
+def summarize_category(service, category, year=None, sample=400, progress_callback=None):
+    """Fetch a sample of messages for a category and aggregate an overview.
+
+    Returns unique senders, recipients, subjects and attachment types so the
+    user can eyeball what the mail is before deciding to delete. Also splits
+    the sample into human-written vs machine/bulk mail using header heuristics.
+    """
+    user_email = _get_user_email(service)
+    query = CATEGORY_QUERIES.get(category, category)
+    if year:
+        query += f" after:{year}/1/1 before:{year + 1}/1/1"
+
+    # Collect up to `sample` message IDs.
+    ids = []
+    page_token = None
+    while len(ids) < sample:
+        result = (
+            service.users()
+            .messages()
+            .list(
+                userId="me",
+                q=query,
+                pageToken=page_token,
+                maxResults=min(500, sample - len(ids)),
+                fields="messages(id),nextPageToken",
+            )
+            .execute()
+        )
+        msgs = result.get("messages", [])
+        if not msgs:
+            break
+        ids.extend(m["id"] for m in msgs)
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            break
+
+    senders = Counter()
+    recipients = Counter()
+    subjects = Counter()
+    attachments = Counter()
+    domains = Counter()
+    human_senders = Counter()
+    machine_senders = Counter()
+    kind_counts = {"human": 0, "machine": 0}
+    total_scanned = 0
+
+    meta_headers = [
+        "From", "To", "Cc", "Subject", "Precedence", "Auto-Submitted",
+        "List-Unsubscribe", "List-Id", "List-Post", "Feedback-ID",
+        "X-Campaign", "X-Mailer-Type",
+    ]
+
+    messages = _batch_get_metadata(service, ids, meta_headers, progress_callback)
+
+    for msg in messages:
+        total_scanned += 1
+        headers = {h["name"]: h["value"] for h in msg.get("payload", {}).get("headers", [])}
+
+        frm = _parse_sender(headers.get("From", ""))
+        senders[frm] += 1
+        _, frm_addr = parseaddr(headers.get("From", ""))
+        if "@" in frm_addr:
+            domains[frm_addr.split("@")[-1].lower()] += 1
+
+        # Anything you sent, or mail in the Sent category, is human by definition.
+        label_ids = msg.get("labelIds", []) or []
+        if category == "Sent" or "SENT" in label_ids:
+            kind = "human"
+        else:
+            kind = _classify_message(headers, user_email)
+        kind_counts[kind] += 1
+        if kind == "human":
+            human_senders[frm] += 1
+        else:
+            machine_senders[frm] += 1
+
+        to = _parse_sender(headers.get("To", ""))
+        recipients[to] += 1
+
+        subj = (headers.get("Subject", "") or "(no subject)").strip()
+        # Strip Re:/Fwd: prefixes and trailing numbers for better grouping.
+        subj_norm = re.sub(r"^((re|fwd|fw)\s*:\s*)+", "", subj, flags=re.I).strip()
+        subjects[subj_norm or "(no subject)"] += 1
+
+        # Detect attachment filenames/types from parts.
+        for part in msg.get("payload", {}).get("parts", []) or []:
+            fn = part.get("filename")
+            if fn:
+                ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else "(no ext)"
+                attachments[ext] += 1
+
+    def top(counter, n=25):
+        return [{"value": k, "count": v} for k, v in counter.most_common(n)]
+
+    return {
+        "category": category,
+        "year": year,
+        "scanned": total_scanned,
+        "total": estimate_count(service, query),
+        "query": query,
+        "top_senders": top(senders),
+        "top_domains": top(domains),
+        "top_recipients": top(recipients),
+        "top_subjects": top(subjects),
+        "attachment_types": top(attachments),
+        "unique_senders": len(senders),
+        "unique_subjects": len(subjects),
+        "human_count": kind_counts["human"],
+        "machine_count": kind_counts["machine"],
+        "top_human_senders": top(human_senders),
+        "top_machine_senders": top(machine_senders),
+    }
 
 
 def get_storage_quota(creds):
@@ -270,6 +501,9 @@ def get_year_category_stats_imap(creds, year):
 def _batch_trash_messages(service, query, progress_callback=None):
     """Move messages matching a query to trash in batches. Returns count trashed."""
     total_trashed = 0
+    grand_total = count_messages_by_query(service, query)
+    if progress_callback:
+        progress_callback(0, grand_total)
 
     while True:
         result = (
@@ -294,7 +528,7 @@ def _batch_trash_messages(service, query, progress_callback=None):
 
         total_trashed += len(msg_ids)
         if progress_callback:
-            progress_callback(total_trashed)
+            progress_callback(total_trashed, grand_total)
 
         time.sleep(0.2)
 
@@ -304,6 +538,85 @@ def _batch_trash_messages(service, query, progress_callback=None):
 def trash_by_year(service, year, progress_callback=None):
     """Move all emails from a specific year to trash."""
     query = f"after:{year}/1/1 before:{year + 1}/1/1"
+    return _batch_trash_messages(service, query, progress_callback)
+
+
+# Gmail search that captures machine / bulk mail server-side. The decisive
+# modern signal is the List-Unsubscribe header (RFC 2369 / 8058) which every
+# legitimate bulk sender must set and humans never do, combined with the
+# automated Gmail categories. Sent mail is always treated as human and excluded.
+MACHINE_MAIL_QUERY = (
+    "-in:sent "
+    "(has:list-unsubscribe OR category:promotions OR category:social "
+    "OR category:updates OR category:forums OR in:spam)"
+)
+
+
+def count_machine_mail(service, year=None):
+    """Count machine/bulk mail (excludes anything you sent)."""
+    query = MACHINE_MAIL_QUERY
+    if year:
+        query += f" after:{year}/1/1 before:{year + 1}/1/1"
+    return count_messages_by_query(service, query)
+
+
+def summarize_machine_mail(service, year=None, sample=200):
+    """Sample the exact mail that trash_machine_mail would delete.
+
+    Returns top senders / domains / subjects so the user can preview what is
+    about to be trashed before confirming.
+    """
+    query = MACHINE_MAIL_QUERY
+    if year:
+        query += f" after:{year}/1/1 before:{year + 1}/1/1"
+
+    ids = []
+    page_token = None
+    while len(ids) < sample:
+        result = (
+            service.users()
+            .messages()
+            .list(userId="me", q=query, pageToken=page_token,
+                  maxResults=min(500, sample - len(ids)),
+                  fields="messages(id),nextPageToken")
+            .execute()
+        )
+        msgs = result.get("messages", [])
+        if not msgs:
+            break
+        ids.extend(m["id"] for m in msgs)
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            break
+
+    senders, domains, subjects = Counter(), Counter(), Counter()
+    messages = _batch_get_metadata(service, ids, ["From", "Subject"])
+    for msg in messages:
+        headers = {h["name"]: h["value"] for h in msg.get("payload", {}).get("headers", [])}
+        senders[_parse_sender(headers.get("From", ""))] += 1
+        _, addr = parseaddr(headers.get("From", ""))
+        if "@" in addr:
+            domains[addr.split("@")[-1].lower()] += 1
+        subj = re.sub(r"^((re|fwd|fw)\s*:\s*)+", "",
+                      (headers.get("Subject", "") or "(no subject)").strip(), flags=re.I).strip()
+        subjects[subj or "(no subject)"] += 1
+
+    def top(c, n=20):
+        return [{"value": k, "count": v} for k, v in c.most_common(n)]
+
+    return {
+        "sampled": len(ids),
+        "top_senders": top(senders),
+        "top_domains": top(domains),
+        "top_subjects": top(subjects),
+    }
+
+
+def trash_machine_mail(service, year=None, progress_callback=None):
+    """Trash non-human (bulk/automated) mail. Sent mail is never touched."""
+    query = MACHINE_MAIL_QUERY
+    if year:
+        query += f" after:{year}/1/1 before:{year + 1}/1/1"
     return _batch_trash_messages(service, query, progress_callback)
 
 
@@ -322,6 +635,9 @@ def trash_spam(service, year=None, progress_callback=None):
         return _batch_trash_messages(service, query, progress_callback)
 
     total = 0
+    grand_total = count_messages_by_query(service, "in:spam")
+    if progress_callback:
+        progress_callback(0, grand_total)
     while True:
         result = (
             service.users()
@@ -341,7 +657,7 @@ def trash_spam(service, year=None, progress_callback=None):
                 pass
 
         if progress_callback:
-            progress_callback(total)
+            progress_callback(total, grand_total)
 
         time.sleep(0.2)
 
@@ -414,47 +730,39 @@ def trash_sent(service, year=None, progress_callback=None):
 
 
 def permanently_delete_trash(service, year=None, progress_callback=None):
-    """Permanently delete trashed emails. If year is given, only delete trash from that year."""
-    total = 0
+    """Permanently delete trashed emails using batchDelete (up to 1000 per call).
+
+    If year is given, only delete trash from that year.
+    """
+    query = "in:trash"
     if year:
-        query = f"in:trash after:{year}/1/1 before:{year + 1}/1/1"
-        while True:
-            result = (
-                service.users()
-                .messages()
-                .list(userId="me", q=query, maxResults=500)
-                .execute()
-            )
-            messages = result.get("messages", [])
-            if not messages:
-                break
-            for msg in messages:
-                try:
-                    service.users().messages().delete(userId="me", id=msg["id"]).execute()
-                    total += 1
-                except Exception:
-                    pass
-            if progress_callback:
-                progress_callback(total)
-            time.sleep(0.2)
-    else:
-        while True:
-            result = (
-                service.users()
-                .messages()
-                .list(userId="me", labelIds=["TRASH"], maxResults=500)
-                .execute()
-            )
-            messages = result.get("messages", [])
-            if not messages:
-                break
-            for msg in messages:
-                try:
-                    service.users().messages().delete(userId="me", id=msg["id"]).execute()
-                    total += 1
-                except Exception:
-                    pass
-            if progress_callback:
-                progress_callback(total)
-            time.sleep(0.2)
+        query += f" after:{year}/1/1 before:{year + 1}/1/1"
+
+    grand_total = count_messages_by_query(service, query)
+    if progress_callback:
+        progress_callback(0, grand_total)
+
+    total = 0
+    while True:
+        result = (
+            service.users()
+            .messages()
+            .list(userId="me", q=query, maxResults=1000,
+                  fields="messages(id),nextPageToken")
+            .execute()
+        )
+        messages = result.get("messages", [])
+        if not messages:
+            break
+
+        ids = [m["id"] for m in messages]
+        # batchDelete handles up to 1000 IDs in a single call — far faster
+        # than deleting one message at a time.
+        service.users().messages().batchDelete(userId="me", body={"ids": ids}).execute()
+        total += len(ids)
+
+        if progress_callback:
+            progress_callback(total, grand_total)
+        time.sleep(0.2)
+
     return total

@@ -2,6 +2,12 @@
 
 A terminal-based Gmail manager that shows your mailbox statistics and helps you clean up emails.
 
+![alt text](image-2.png)
+
+![alt text](image-3.png)
+
+![alt text](image-4.png)
+
 ![alt text](image-1.png)
 
 ![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue)
